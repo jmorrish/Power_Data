@@ -1,3 +1,5 @@
+import datetime
+
 import streamlit as st
 from streamlit_folium import st_folium
 import folium
@@ -7,32 +9,38 @@ from datetime import timedelta
 
 from energy import (
     PVParams, WindParams, HydroParams, BatteryParams,
-    run_point_sim
+    run_point_sim, resample_hourly
 )
 
 st.set_page_config(page_title="Marine Hybrid Power Simulator", layout="wide")
-st.title("Simulator")  # Changed for multi-page clarity
+st.title("Simulator")
 st.caption("A tool for modelling solar, wind, hydrogeneration on marine platforms with batteries.")
+
+st.session_state.setdefault('lat', 50.7)
+st.session_state.setdefault('lon', -3.5)
 
 col_site, col_map = st.columns([1, 2])
 with col_site:
     st.header("Site Selection")
-    lat = st.number_input("Latitude", -90.0, 90.0, 50.7, format="%.4f")
-    lon = st.number_input("Longitude", -180.0, 180.0, -3.5, format="%.4f")
-    year = st.number_input("Simulation Year", 1984, 2100, 2024)
+    lat = st.number_input("Latitude", -90.0, 90.0, key='lat', format="%.4f")
+    lon = st.number_input("Longitude", -180.0, 180.0, key='lon', format="%.4f")
+    current_year = datetime.date.today().year
+    year = st.number_input("Simulation Year", 1984, current_year, min(2024, current_year))
 
 with col_map:
-    m = folium.Map(location=[lat, lon], zoom_start=6)
-    folium.Marker([lat, lon]).add_to(m)
+    m = folium.Map(location=[st.session_state['lat'], st.session_state['lon']], zoom_start=6)
+    folium.Marker([st.session_state['lat'], st.session_state['lon']]).add_to(m)
     map_data = st_folium(m, width=700, height=400)
     if map_data and map_data["last_clicked"]:
-        lat = map_data["last_clicked"]["lat"]
-        lon = map_data["last_clicked"]["lng"]
-        st.info(f"Updated: Lat {lat:.4f}, Lon {lon:.4f}")
+        new_lat = round(map_data["last_clicked"]["lat"], 4)
+        new_lon = round(map_data["last_clicked"]["lng"], 4)
+        if abs(new_lat - st.session_state['lat']) > 1e-4 or abs(new_lon - st.session_state['lon']) > 1e-4:
+            st.session_state['lat'] = new_lat
+            st.session_state['lon'] = new_lon
+            st.rerun()
 
-# NEW: Checkboxes for enabling generation methods
 st.subheader("Generation Methods")
-col_methods = st.columns(4)  # UPDATED: Added one more column for the new checkbox
+col_methods = st.columns(4)
 with col_methods[0]:
     use_pv = st.checkbox("Enable Solar PV", True)
 with col_methods[1]:
@@ -40,7 +48,7 @@ with col_methods[1]:
 with col_methods[2]:
     use_hydro = st.checkbox("Enable Hydro", True)
 with col_methods[3]:
-    interference = st.checkbox("Enable Solar-Wind Interference (Solar >50W stops Wind)", False)  # NEW
+    interference = st.checkbox("Enable Solar-Wind Interference (Solar >50W stops Wind)", False)
 
 col_pv, col_wind = st.columns(2)
 with col_pv:
@@ -70,7 +78,7 @@ with col_wind:
     cut_out = st.number_input("Cut-out Speed (m/s)", 10.0, 50.0, 25.0)
     wind_eff = st.slider("System Efficiency (%)", 50, 100, 90) / 100
     wind_avail = st.slider("Availability (%)", 70, 100, 95) / 100
-    count_wind = st.number_input("Number of Turbines", 1, 100, 1)  # NEW
+    count_wind = st.number_input("Number of Turbines", 1, 100, 1)
 
 col_hydro, col_batt = st.columns(2)
 with col_hydro:
@@ -79,7 +87,7 @@ with col_hydro:
     Cp = st.number_input("Power Coefficient (Cp)", 0.05, 0.59, 0.35)
     hydro_eff = st.slider("Mech/Elec Efficiency (%)", 50, 100, 85) / 100
     hydro_avail = st.slider("Availability (%)", 50, 100, 90) / 100
-    count_hydro = st.number_input("Number of Generators", 1, 100, 1)  # NEW
+    count_hydro = st.number_input("Number of Generators", 1, 100, 1)
 
 with col_batt:
     st.header("Battery")
@@ -123,7 +131,6 @@ with col_data:
     if uploaded_file is not None:
         uploaded_currents = pd.read_csv(uploaded_file, index_col="time", parse_dates=True)
         uploaded_currents = resample_hourly(uploaded_currents)
-    # NEW: Uploads for solar and wind
     upload_solar_file = st.file_uploader("Upload Hourly Solar Met CSV (overrides fetched, columns: GHI, DNI, DHI, T2M_C, WS10M optional)", type="csv")
     uploaded_solar = None
     if upload_solar_file is not None:
@@ -142,20 +149,24 @@ with col_data:
         peak_v = st.number_input("Peak Current Speed (m/s)", 0.0, 5.0, 1.5)
 
 if st.button("Run Simulation", type="primary"):
+    if fouled_min > fouled_max:
+        st.error("Fouled Min must be less than or equal to Fouled Max.")
+        st.stop()
+
     with st.spinner("Fetching data and simulating..."):
         pv_params = PVParams(
             Wp, count, tilt, az, gamma, noct, dc_loss, mppt_eff, inv_eff, misc_pr, module_efficiency=module_eff,
             fouled_min_pct=fouled_min, fouled_max_pct=fouled_max, cleaning_cycle_days=cleaning_cycle
         )
-        wind_params = WindParams(hub_h, z0, wind_eff, cut_in, rated_v, rated_p, cut_out, wind_avail, count=count_wind)  # UPDATED: Pass count
-        hydro_params = HydroParams(dia, Cp, hydro_eff, hydro_avail, count=count_hydro)  # UPDATED: Pass count
+        wind_params = WindParams(hub_h, z0, wind_eff, cut_in, rated_v, rated_p, cut_out, wind_avail, count=count_wind)
+        hydro_params = HydroParams(dia, Cp, hydro_eff, hydro_avail, count=count_hydro)
         batt_params = BatteryParams(cap_Wh, dod, eta_rt, max_chg, max_dis)
         df, summary = run_point_sim(
             lat, lon, year, pv_params, wind_params, hydro_params, batt_params, load_kwh,
             use_cmems, uploaded_currents, use_manual_currents, mean_v, peak_v, cmems_dataset_id=cmems_dataset_id,
-            uploaded_solar=uploaded_solar, uploaded_wind=uploaded_wind,  # NEW
-            use_pv=use_pv, use_wind=use_wind, use_hydro=use_hydro,  # NEW
-            interference=interference  # NEW
+            uploaded_solar=uploaded_solar, uploaded_wind=uploaded_wind,
+            use_pv=use_pv, use_wind=use_wind, use_hydro=use_hydro,
+            interference=interference
         )
     st.success("Simulation complete!")
 
